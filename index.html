@@ -282,7 +282,110 @@ body.accessible-font,body.accessible-font h1,body.accessible-font h2,body.access
  .perfection-target svg{width:125pt}
 }
 </style>
-<script src="phonon-lector.js?v=20261127"></script>
+<script>
+'use strict';
+
+const PHONON_VOICES = {
+  "Nerea": "./phonon/voces/EQcQFGkYfMn5YJgx.safetensors",
+  "Guillermo": "./phonon/voces/FaLVVqpFQcDOtq45.safetensors",
+  "Noa": "./phonon/voces/b6FvJAiokjdqIti4.safetensors",
+  "Borja": "./phonon/voces/tIjCgP8v3RY8UpgM.safetensors",
+  "Candela": "./phonon/voces/c9wqBDmQiBie5q6Y.safetensors",
+  "Marcos": "./phonon/voces/jvPx8j8zLGQ3utZz.safetensors",
+  "Celia": "./phonon/voces/rmLBOdHrfkFym9MM.safetensors",
+  "Iker": "./phonon/voces/t-_TS1e-0GzDAX02.safetensors",
+  "Alba": "./phonon/voces/u2UscyAnHilpiwmf.safetensors",
+  "Nuno": "./phonon/voces/fghJGlv90qu8OJ36.safetensors",
+  "Alicia": "./phonon/voces/4701YgRXjkBcg6sL.safetensors",
+  "Izan": "./phonon/voces/Ejb29qHnSOK0cIHY.safetensors"
+};
+
+const phononPublicRoot = 'https://orientadoracarmenmora-max.github.io/eso-preevaluacion/phonon/';
+const phononRoot = location.origin === new URL(phononPublicRoot).origin ? phononPublicRoot : '../_phonon/';
+const googleChromeLabel = 'Google Español (en Chrome)';
+
+function phononOptions() {
+  const group = document.createElement('optgroup');
+  group.label = 'Phonon · Español de España';
+  for (const name of Object.keys(PHONON_VOICES)) group.append(new Option(name, 'phonon:' + name));
+  return group;
+}
+
+function createPhononReader({progress, report}) {
+  let modelPromise;
+
+  function preload() {
+    if (modelPromise) return modelPromise;
+    if (progress) { progress.hidden = false; progress.removeAttribute('value'); }
+    report('Preparando las voces de Phonon…');
+    modelPromise = import(new URL(phononRoot + 'motor/index.js', location.href)).then(({PhononTTS}) => PhononTTS.load({
+      lang: 'es', quant: 'q8', device: 'cpu', threads: 1,
+      model: {
+        config: phononRoot + 'modelo-phonon-es-v1/config.json',
+        tokenizer: phononRoot + 'modelo-phonon-es-v1/tokenizer.json',
+        weights: {q8: phononRoot + 'modelo-phonon-es-v1/model.q8.gguf'},
+        voices: Object.fromEntries(Object.entries(PHONON_VOICES).map(([name, path]) => [name, phononRoot + path.replace('./phonon/', '')])), defaultVoice: 'Nerea'
+      },
+      onProgress({file, total, loaded}) {
+        if (progress && file === 'weights' && total) progress.value = (loaded / total) * 100;
+      }
+    })).then(model => {
+      report('');
+      return model;
+    }).catch(error => {
+      console.warn('Phonon:', error);
+      report('Phonon no disponible. Puedes elegir una voz del dispositivo.');
+      modelPromise = undefined;
+      throw error;
+    }).finally(() => {
+      if (progress) progress.hidden = true;
+    });
+    return modelPromise;
+  }
+
+  async function play(text, voice, speed, signal) {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    const audio = new Audio();
+    const close = () => { if (audio.state !== 'closed') void audio.close().catch(() => {}); };
+    let resolveAbort;
+    const cancelled = new Promise(resolve => { resolveAbort = resolve; });
+    const onAbort = () => { close(); resolveAbort(); };
+    signal.addEventListener('abort', onAbort, {once: true});
+    try {
+      const [model] = await Promise.all([preload(), audio.resume()]);
+      if (signal.aborted) return;
+      const stream = model.stream(text, {voice, signal});
+      void stream.done.catch(() => {});
+      let end = 0;
+      let last;
+      for await (const pcm of stream) {
+        if (signal.aborted) return;
+        const buffer = audio.createBuffer(1, pcm.length, model.sampleRate);
+        buffer.copyToChannel(pcm, 0);
+        const node = audio.createBufferSource();
+        node.buffer = buffer;
+        node.playbackRate.value = speed;
+        node.connect(audio.destination);
+        end = Math.max(end, audio.currentTime + 0.035);
+        last = new Promise(resolve => { node.onended = resolve; });
+        node.start(end);
+        end += buffer.duration / speed;
+      }
+      await stream.done;
+      if (signal.aborted) return;
+      if (!last) throw new Error('Phonon no generó audio.');
+      await Promise.race([last, cancelled]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      close();
+    }
+  }
+
+  return {preload, play};
+}
+
+
+</script>
 <script>
 const FUENTE_PIPER = "\nlet model, config, phonemizer;\nconst phonemizerBase = 'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/';\nconst runtimeBase = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.3/dist/';\nconst voiceBase = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/';\nconst models = {\n  piper: 'sharvard/medium/es_ES-sharvard-medium.onnx'\n};\nlet phrases = [];\n\nasync function fetchModel(url) {\n  let cache;\n  try {\n    cache = await self.caches.open('piper-sharvard-v1');\n    const saved = await cache.match(url);\n    if (saved) return { response: saved, save: async () => {} };\n  } catch (error) {\n    console.warn('Piper: almacenamiento no disponible', error);\n  }\n  const response = await fetch(url);\n  if (!response.ok) throw new Error('Descarga de Piper: ' + response.status);\n  const copy = cache ? response.clone() : null;\n  return {\n    response,\n    async save() {\n      if (!copy) return;\n      try {\n        await cache.put(url, copy);\n      } catch (error) {\n        console.warn('Piper: no se pudo guardar la voz', error);\n      }\n    }\n  };\n}\n\nasync function readVoiceModel(response) {\n  const total = Number(response.headers.get('content-length'));\n  if (!total || !response.body) return response.arrayBuffer();\n  const reader = response.body.getReader();\n  const chunks = [];\n  let loaded = 0;\n  let lastPercent = -1;\n  while (true) {\n    const { done, value } = await reader.read();\n    if (done) break;\n    chunks.push(value);\n    loaded += value.byteLength;\n    const percent = Math.min(99, Math.floor(loaded * 100 / total));\n    if (percent !== lastPercent) {\n      lastPercent = percent;\n      self.postMessage({ percent });\n    }\n  }\n  return new Blob(chunks).arrayBuffer();\n}\n\nlet pending = Promise.resolve();\nself.onmessage = ({ data }) => {\n  pending = pending.then(() => synthesize(data));\n};\n\nasync function synthesize({ text, speed, id, modelKey }) {\n  try {\n    if (!model) {\n      const modelUrl = voiceBase + models[modelKey];\n      importScripts(runtimeBase + 'ort.wasm.min.js',\n        'https://cdn.jsdelivr.net/gh/piper-tts/piper-tts.github.io@main/vendor/phonemize/piper_phonemize.js');\n      ort.env.wasm.wasmPaths = runtimeBase;\n      ort.env.wasm.numThreads = 1;\n      const [voiceFile, settings] = await Promise.all([fetchModel(modelUrl), fetchModel(modelUrl + '.json')]);\n      const [modelBytes, voiceConfig] = await Promise.all([\n        readVoiceModel(voiceFile.response),\n        settings.response.json(),\n        voiceFile.save(),\n        settings.save()\n      ]);\n      self.postMessage({ percent: 100 });\n      config = voiceConfig;\n      model = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });\n      phonemizer = await createPiperPhonemize({\n        locateFile: file => phonemizerBase + file,\n        print: line => phrases.push(JSON.parse(line))\n      });\n    }\n    phrases = [];\n    phonemizer.callMain(['--espeak_data', '/espeak-ng-data', '--language', config.espeak.voice,\n      '--input', JSON.stringify([{ text }])]);\n    const ids = phrases.flatMap(phrase => phrase.phoneme_ids);\n    const eos = config.phoneme_id_map['$'][0];\n    const samples = [];\n    const gap = new Float32Array(Math.round(config.audio.sample_rate * 0.18));\n    for (let start = 0; start < ids.length;) {\n      const end = ids.indexOf(eos, start);\n      const sentence = ids.slice(start, end < 0 ? ids.length : end + 1);\n      start += sentence.length;\n      const inputs = {\n        input: new ort.Tensor('int64', BigInt64Array.from(sentence, BigInt), [1, sentence.length]),\n        input_lengths: new ort.Tensor('int64', [BigInt(sentence.length)], [1]),\n        scales: new ort.Tensor('float32', [config.inference.noise_scale, config.inference.length_scale / speed, config.inference.noise_w], [3]),\n      };\n      if (config.num_speakers > 1) inputs.sid = new ort.Tensor('int64', [1n], [1]);\n      const { output } = await model.run(inputs);\n      samples.push(new Float32Array(output.data), gap);\n    }\n    if (!samples.length) throw new Error('Piper no produjo audio.');\n    const pcm = new Float32Array(samples.reduce((length, chunk) => length + chunk.length, 0));\n    let offset = 0;\n    for (const chunk of samples) {\n      pcm.set(chunk, offset);\n      offset += chunk.length;\n    }\n    self.postMessage({ id, pcm, sampleRate: config.audio.sample_rate }, [pcm.buffer]);\n  } catch (error) {\n    self.postMessage({ id, error: String(error) });\n  }\n}\n";
 function crearLectorTutoria(selector, velocidad, estado, ocupado) {
@@ -320,7 +423,7 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
       ...otras.map(item => new Option(item.name + ' · es-ES', item.voiceURI))
     );
     selector.value = [...selector.options].some(o => o.value === elegida && !o.disabled)
-      ? elegida : chrome && google ? 'google' : 'phonon:Noa';
+      ? elegida : chrome && google ? 'google' : 'phonon:Nerea';
   }
 
   function detener() {
@@ -471,20 +574,20 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
 }
 
 </script><style id="phonon-credits-style">.info-access-row{display:inline-flex;align-items:center;gap:.35rem;flex:none;max-width:100%}.info-access-row>.phonon-info-trigger{flex:none;min-width:2.15rem;padding:.3rem;border-radius:50%;aspect-ratio:1}.phonon-info-dialog{max-width:min(34rem,calc(100% - 2rem));max-height:85vh;overflow:auto;color:CanvasText;background:Canvas;border:1px solid currentColor;border-radius:1rem;padding:1.1rem}.phonon-info-dialog::backdrop{background:#0007}</style></head>
+<style>
+#licencias-documento{position:static;display:block;max-width:72rem;margin:2rem auto 0;padding:1rem;line-height:1.5;text-align:start;font-size:.9rem}
+#licencias-documento h3{font-size:1rem;margin:.65rem 0 .35rem}
+#licencias-documento p{margin:.35rem 0}
+.info-access-row>#study-info-open.info-small,.info-access-row>.info-small,.info-access-row>details>summary.info-small,.reading-toolbar>.info-small{
+ box-sizing:border-box;width:1.6rem;min-width:1.6rem;height:1.6rem;min-height:1.6rem;padding:0;
+ display:inline-grid;place-items:center;flex:none;border-radius:50%;font-size:.95rem;line-height:1;text-decoration:none;margin:0
+}
+.info-access-row .info-small>span{width:100%;height:100%;font-size:.95rem}
+</style>
 <body>
 <a class="skip" href="#contenido">Ir a la actividad</a>
 <header><div class="shell">
-<div class="access-bar" role="group" aria-label="Lectura y accesibilidad">
-<button class="bar-action" id="listen"><span aria-hidden="true">▶</span> Escuchar</button>
-<button class="bar-action" id="stop" disabled><span aria-hidden="true">■</span> Detener</button>
-<details class="bar-menu">
-<summary>Elegir voz y velocidad</summary>
-<div class="bar-panel voice-panel">
-<label>Voz en español <select id="voice"><option value="">Predeterminada</option></select></label>
-<label>Velocidad <select id="rate"><option value=".8">Lenta</option><option selected value="1">Normal</option><option value="1.2">Rápida</option></select></label>
-</div>
-</details>
-<div class="info-access-row"><button type="button" class="phonon-info-trigger" aria-label="Información" aria-haspopup="dialog" aria-controls="phonon-info-dialog" id="phonon-info-trigger">ⓘ</button><details class="bar-menu access-menu">
+<div class="access-bar" role="group" aria-label="Lectura y accesibilidad"><div class="info-access-row"><button type="button" class="info-small phonon-info-trigger" aria-label="Información" aria-haspopup="dialog" aria-controls="phonon-info-dialog" id="phonon-info-trigger">ⓘ</button><details class="bar-menu access-menu">
 <summary>Accesibilidad</summary>
 <div class="bar-panel">
 <div class="row"><button id="smaller" aria-label="Reducir tamaño de letra">A−</button><output id="size" aria-live="polite">100 %</output><button id="larger" aria-label="Aumentar tamaño de letra">A+</button></div>
@@ -494,6 +597,16 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
 <button id="print">PDF</button>
 </div>
 </details></div>
+<button class="bar-action" id="listen"><span aria-hidden="true">▶</span> Escuchar</button>
+<button class="bar-action" id="stop" disabled><span aria-hidden="true">■</span> Detener</button>
+<details class="bar-menu">
+<summary>Elegir voz y velocidad</summary>
+<div class="bar-panel voice-panel">
+<label>Voz en español <select id="voice"><option value="">Predeterminada</option></select></label>
+<label>Velocidad <select id="rate"><option value=".8">Lenta</option><option selected value="1">Normal</option><option value="1.2">Rápida</option></select></label>
+</div>
+</details>
+
 </div>
 <p class="sr-only" id="audioStatus" role="status">La lectura explica la pantalla actual e incluye las respuestas abiertas.</p>
 </div></header>
@@ -1239,5 +1352,6 @@ $('print').onclick = () => {
 applyPrefs();
 show(false);
 </script>
-<dialog class="phonon-info-dialog" id="phonon-info-dialog" aria-label="Información"><section class="phonon-credits" aria-label="Voces y licencias"><h3>Voces y licencias</h3><p><a href="https://huggingface.co/gradium/phonon-40m-es">Phonon 40M Español</a> de Gradium · versión Q8 · <a href="https://creativecommons.org/licenses/by-nc/4.0/deed.es">CC BY-NC 4.0</a> (uso no comercial).</p><p><a href="https://huggingface.co/gradium/phonon-voices">Catálogo de voces de Gradium</a> · <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0</a>.</p></section><form method="dialog"><button type="submit" autofocus>Cerrar</button></form></dialog><script>document.getElementById("phonon-info-trigger").addEventListener("click",()=>document.getElementById("phonon-info-dialog").showModal());</script></body>
+<dialog class="phonon-info-dialog" id="phonon-info-dialog" aria-label="Información"><form method="dialog"><button type="submit" autofocus>Cerrar</button></form><section id="licencias-documento" aria-label="Licencias del material"><p>Material didáctico original de Carmen Martínez Mora · <a rel="license" href="https://creativecommons.org/licenses/by-nc-nd/4.0/deed.es">CC BY-NC-ND 4.0</a>.</p><section class="phonon-credits" aria-label="Voces y licencias"><p>Voces y licencias: <a href="https://huggingface.co/gradium/phonon-40m-es">Phonon 40M Español</a> de Gradium · versión Q8 · <a href="https://creativecommons.org/licenses/by-nc/4.0/deed.es">CC BY-NC 4.0</a> (uso no comercial). · <a href="https://huggingface.co/gradium/phonon-voices">Catálogo de voces de Gradium</a> · <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0</a>.</p></section></section></dialog><script>document.getElementById("phonon-info-trigger").addEventListener("click",()=>document.getElementById("phonon-info-dialog").showModal());</script>
+</body>
 </html>
