@@ -343,7 +343,7 @@ function createPhononReader({progress, report}) {
     return modelPromise;
   }
 
-  async function play(text, voice, speed, signal) {
+  async function play(text, voice, speed, signal, recibirAudio) {
     const Audio = window.AudioContext || window.webkitAudioContext;
     const audio = new Audio();
     const close = () => { if (audio.state !== 'closed') void audio.close().catch(() => {}); };
@@ -352,7 +352,9 @@ function createPhononReader({progress, report}) {
     const onAbort = () => { close(); resolveAbort(); };
     signal.addEventListener('abort', onAbort, {once: true});
     try {
-      const [model] = await Promise.all([preload(), audio.resume()]);
+      const listo = audio.resume();
+      recibirAudio(audio);
+      const [model] = await Promise.all([preload(), listo]);
       if (signal.aborted) return;
       const stream = model.stream(text, {voice, signal});
       void stream.done.catch(() => {});
@@ -401,6 +403,29 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
   try { elegida = localStorage.getItem(clave) || ''; } catch {}
   let worker, audio, source, temporizador, solicitud = 0;
   let activado = false;
+  let enPausa = false;
+  let audioActivo;
+  let continuarFrase;
+
+  function actualizarPausa(contexto) {
+    const cambio = enPausa ? contexto.suspend() : contexto.resume();
+    void cambio.catch(() => {});
+  }
+
+  function alternarPausa() {
+    enPausa = !enPausa;
+    if (audioActivo) actualizarPausa(audioActivo);
+    if (activado) {
+      if (enPausa) synth.pause();
+      else synth.resume();
+    }
+    if (!enPausa && continuarFrase) {
+      const continuar = continuarFrase;
+      continuarFrase = null;
+      continuar();
+    }
+    return enPausa;
+  }
 
   function voces() {
     const lista = synth?.getVoices().filter(item => /^es[-_]ES$/i.test(item.lang)) || [];
@@ -431,8 +456,14 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
     speechJob?.abort();
     speechJob = null;
     clearTimeout(temporizador);
-    if (activado) synth?.cancel();
+    if (activado) {
+      synth.cancel();
+      if (enPausa) synth.resume();
+    }
     activado = false;
+    enPausa = false;
+    audioActivo = null;
+    continuarFrase = null;
     if (source) {
       source.onended = null;
       source.stop();
@@ -452,14 +483,13 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
     const seleccion = selector.value;
     const disponibles = {google, device, piper:piper ? 'piper' : null};
     const orden = seleccion
-      ? [Object.hasOwn(disponibles, seleccion) ? disponibles[seleccion] : otras.find(voz => voz.voiceURI === seleccion)]
+      ? [Object.prototype.hasOwnProperty.call(disponibles, seleccion) ? disponibles[seleccion] : otras.find(voz => voz.voiceURI === seleccion)]
       : [chrome && google, device, disponibles.piper];
     const candidatas = seleccion.startsWith('phonon:') ? [device].filter(Boolean) : orden.filter(Boolean);
     let indice = 0;
 
     function finalizar(mensaje) {
-      clearTimeout(temporizador);
-      ocupado(false);
+      detener();
       estado(mensaje);
     }
 
@@ -478,6 +508,7 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
       function siguiente() {
         if (turno !== solicitud) return;
         if (indice === cola.length) { finalizar(''); return; }
+        if (enPausa) { continuarFrase = siguiente; return; }
         const parte = cola[indice];
         const frase = new SpeechSynthesisUtterance(parte.text);
         frase.voice = voz;
@@ -509,6 +540,8 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
       try {
         audio ||= new Audio();
         const ready = audio.resume();
+        audioActivo = audio;
+        if (enPausa) actualizarPausa(audio);
         ready.catch(fallo);
         if (!worker) {
           const url = URL.createObjectURL(new Blob([FUENTE_PIPER], {type:'text/javascript'}));
@@ -552,9 +585,16 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
       speechJob = job;
       estado('');
       const texto = cola.map(parte => parte.text.replace(/([\p{L}\p{N}])$/u, '$1.')).join(' ');
-      void phonon.play(texto, seleccion.slice(7), rate, job.signal)
+      void phonon.play(texto, seleccion.slice(7), rate, job.signal, contexto => {
+        audioActivo = contexto;
+        if (enPausa) actualizarPausa(contexto);
+      })
         .then(() => { if (turno === solicitud) finalizar(''); })
-        .catch(() => { if (turno === solicitud) probar(); });
+        .catch(() => {
+          if (turno !== solicitud) return;
+          audioActivo = null;
+          probar();
+        });
       return;
     }
     probar();
@@ -570,7 +610,7 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
   setTimeout(() => {
     if (selector.value.startsWith('phonon:')) void phonon.preload().catch(()=>{});
   }, 500);
-  return {hablar, detener};
+  return {hablar, detener, alternarPausa};
 }
 
 </script><style id="phonon-credits-style">.info-access-row{display:inline-flex;align-items:center;gap:.35rem;flex:none;max-width:100%}.info-access-row>.phonon-info-trigger{flex:none;min-width:2.15rem;padding:.3rem;border-radius:50%;aspect-ratio:1}.phonon-info-dialog{max-width:min(34rem,calc(100% - 2rem));max-height:85vh;overflow:auto;color:CanvasText;background:Canvas;border:1px solid currentColor;border-radius:1rem;padding:1.1rem}.phonon-info-dialog::backdrop{background:#0007}</style></head>
@@ -584,29 +624,90 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
 }
 .info-access-row .info-small>span{width:100%;height:100%;font-size:.95rem}
 </style>
+<style>
+@media screen {
+  .access-bar {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) 44px;
+    column-gap: 4px;
+    align-items: center;
+    padding: 5px 6px;
+    position: relative;
+    z-index: 2;
+  }
+  .access-bar #phonon-info-trigger, .access-bar .access-menu > summary {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 1px solid #ad9bb6;
+    border-radius: 50%;
+    text-decoration: none;
+  }
+  .access-bar .access-menu { position: relative; }
+  .access-bar .access-menu > summary { list-style: none; }
+  .access-menu > summary::-webkit-details-marker { display: none; }
+  .access-bar .access-menu > .bar-panel {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    width: min(19rem, calc(100vw - 2rem));
+    max-height: 65vh;
+    padding: .75rem;
+    overflow: auto;
+    background: #f8f6ef;
+    border: 1px solid #ad9bb6;
+    border-radius: .6rem;
+  }
+  .access-bar .access-menu { margin: 0; }
+  .access-bar .access-menu > .bar-panel { color: var(--ink); background: var(--paper); }
+  .access-bar .voice-panel {
+    position: static;
+    width: 100%;
+    grid-template-columns: 1fr;
+    border: 0;
+    box-shadow: none;
+    padding: .5rem 0;
+  }
+  .reading-controls { display: flex; justify-content: center; align-items: center; gap: 4px; }
+  .access-bar .reading-controls button {
+    min-height: 38px;
+    min-width: 38px;
+    padding: 2px 8px;
+    border: 1px solid #ad9bb6;
+    border-radius: 999px;
+    font-size: .85rem;
+    text-decoration: none;
+  }
+  .access-bar .reading-controls :is(#pause-reading, #stop) { padding-inline: 0; }
+}
+</style>
 <body>
 <a class="skip" href="#contenido">Ir a la actividad</a>
 <header><div class="shell">
-<div class="access-bar" role="group" aria-label="Lectura y accesibilidad"><div class="info-access-row"><button type="button" class="info-small phonon-info-trigger" aria-label="Información" aria-haspopup="dialog" aria-controls="phonon-info-dialog" id="phonon-info-trigger">ⓘ</button><details class="bar-menu access-menu">
-<summary>Accesibilidad</summary>
+<div class="access-bar" role="group" aria-label="Lectura y accesibilidad"><button type="button" class="info-small phonon-info-trigger" aria-label="Información" aria-haspopup="dialog" aria-controls="phonon-info-dialog" id="phonon-info-trigger">ⓘ</button><div class="reading-controls" role="group" aria-label="Controles de lectura">
+ <button class="bar-action" id="listen" type="button">Escuchar</button>
+ <button class="bar-action" id="pause-reading" type="button" aria-label="Pausar" title="Pausar" disabled><span aria-hidden="true">Ⅱ</span></button>
+ <button class="bar-action" id="stop" type="button" aria-label="Parar" title="Parar" disabled><span aria-hidden="true">■</span></button>
+</div>
+<details class="bar-menu access-menu">
+<summary aria-label="Accesibilidad"><svg class="access-universal-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10.5"/><circle cx="12" cy="6.5" r="1" fill="currentColor" stroke="none"/><path d="M7 10h10m-5 0v4m0 0-2.5 4m2.5-4 2.5 4"/></svg></summary>
 <div class="bar-panel">
 <div class="row"><button id="smaller" aria-label="Reducir tamaño de letra">A−</button><output id="size" aria-live="polite">100 %</output><button id="larger" aria-label="Aumentar tamaño de letra">A+</button></div>
 <label>Tipo de letra <select id="font"><option value="original">Original</option><option value="verdana">Verdana</option><option value="arial">Arial</option></select></label>
 <label>Contraste <select id="contrast"><option value="original">Presentación original</option><option value="light-on-dark">Blanco sobre negro</option><option value="dark-on-light">Negro sobre blanco</option></select></label>
 <button id="reset" class="primary">Presentación original</button>
 <button id="print">PDF</button>
-</div>
-</details></div>
-<button class="bar-action" id="listen"><span aria-hidden="true">▶</span> Escuchar</button>
-<button class="bar-action" id="stop" disabled><span aria-hidden="true">■</span> Detener</button>
-<details class="bar-menu">
+<details id="voice-menu">
 <summary>Elegir voz y velocidad</summary>
 <div class="bar-panel voice-panel">
 <label>Voz en español <select id="voice"><option value="">Predeterminada</option></select></label>
 <label>Velocidad <select id="rate"><option value=".8">Lenta</option><option selected value="1">Normal</option><option value="1.2">Rápida</option></select></label>
 </div>
 </details>
-
+</div>
+</details>
 </div>
 <p class="sr-only" id="audioStatus" role="status">La lectura explica la pantalla actual e incluye las respuestas abiertas.</p>
 </div></header>
@@ -637,7 +738,7 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
 </svg></span></h1>
 <h2>Cuando los exámenes pesan</h2>
 <p class="lead">Pon palabras a la presión de los exámenes y ensaya qué hacer cuando cuesta empezar, seguir o parar.</p>
-<footer class="slide-credit"><div class="pressure-question cover-signature">#orientadoracarmenmora</div></footer>
+
 </section>
 
 <section class="slide" id="presion" aria-labelledby="t1">
@@ -976,7 +1077,6 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
 <p class="pressure-question" id="farewell-signature">#orientadoracarmenmora</p>
 </section>
 
-<footer id="presentationCredit" class="presentation-credit muted screen-only" hidden>© 2026 Carmen Martínez Mora. Todos los derechos reservados.</footer>
 <div class="row stepper" aria-label="Navegación entre actividades">
 <button id="prev">Anterior</button><div class="stepper-center"><nav class="index-nav" aria-label="Índice de la tutoría">
 <details class="index-menu" id="indexMenu">
@@ -1001,7 +1101,18 @@ const defaults = {font:'original',size:100,rate:'1',voice:'',contrast:'original'
 let prefs = {...defaults};
 try { prefs = {...prefs,...JSON.parse(localStorage.getItem('pausa-ajustes'))}; } catch {}
 let index = 0;
-const lector = crearLectorTutoria($('voice'), $('rate'), message => $('audioStatus').textContent = message, reading => $('stop').disabled = !reading);
+function showReadingPause(paused) {
+  const button = $('pause-reading');
+  const label = paused ? 'Reanudar' : 'Pausar';
+  button.setAttribute('aria-label', label);
+  button.title = label;
+  button.firstElementChild.textContent = paused ? '▶' : 'Ⅱ';
+}
+const lector = crearLectorTutoria($('voice'), $('rate'), message => $('audioStatus').textContent = message, reading => {
+  $('stop').disabled = $('pause-reading').disabled = !reading;
+  if(!reading) showReadingPause(false);
+});
+$('pause-reading').onclick = () => showReadingPause(lector.alternarPausa());
 function stopSpeech(message = defaultAudio) {
   lector.detener();
   $('audioStatus').textContent = message;
@@ -1013,7 +1124,6 @@ function sectionNumber() {
 function show(focus) {
   const requested = slides.findIndex(slide => '#' + slide.id === location.hash);
   index = Math.max(0, requested);
-  $('presentationCredit').hidden = index === 0;
   slides.forEach((slide, i) => { slide.hidden = i !== index; });
   if (slides[index].id === 'portada' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     const flight = $('coverHeartFlight');
